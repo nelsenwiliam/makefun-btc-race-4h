@@ -119,6 +119,12 @@ class Bot:
             return 0
         return int((self.ema_fast - self.ema_slow) * 10000 / self.ema_slow)
 
+    def _dip_bps(self, close):
+        """How far `close` sits below the slow EMA, in bps (int)."""
+        if self.ema_slow is None or self.ema_slow == 0:
+            return 0
+        return int((close - self.ema_slow) * 10000 / self.ema_slow)
+
     def _momentum(self):
         """Confirmed up-move: fast EMA above slow EMA, 5-bar rise >= 20 bps."""
         return (self.ema_fast > self.ema_slow
@@ -198,7 +204,7 @@ class Bot:
                 self.half_taken = False
                 return [self._buy(amount)]
         # DIP: a deep dip below the slow EMA bounces on this window.
-        if (self.ema_slow is not None and self._gap_bps() <= -DIP_GAP_BPS
+        if (self._dip_bps(close) <= -DIP_GAP_BPS
                 and self.since_exit >= CORE_COOLDOWN
                 and self.cash >= self.min_notional):
             self.mode = "dip"
