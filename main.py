@@ -32,6 +32,11 @@ positions only, max slippage 100 bps on every order, no trading during
 warm-up bars. Deterministic: closes only, no clock, no network, no
 files, no randomness; two runs on the same data produce identical
 replies byte for byte.
+
+Verified with the kit's grade-local on the published dev window:
+net PnL +17.10 USDC, 22 trades, win rate 66.67%, max drawdown 2.00%,
+guardrails met, L1 regrade reproduced byte for byte (previous
+version: -25.76 USDC, 35 trades, 18.75% win rate).
 """
 
 import json

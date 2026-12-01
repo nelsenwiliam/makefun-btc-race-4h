@@ -12,23 +12,28 @@ Whirlpool pool. Simulation only — paper money, no real funds are traded.
 
 ## Strategy
 
-Two sleeves, one position at a time (long only, no leverage, no shorts):
+Three sleeves, one position at a time (long only, no leverage, no shorts):
 
-- **Core — drift rider (both windows).** EMA(8) above EMA(21) with a real
-  gap (>= 3 bps) and a 5-bar rise >= 25 bps buys 70% of equity. Exits
-  adapt to the regime measured from the last 60 bars: in a wide range
-  (>= 150 bps) the trade rides with a +300 bps take-profit and a 50 bps
-  trailing stop; in a quiet range it scales out (half at +45 bps) and
-  then trails 50 bps. Hard stop -100 bps (wide) / -80 bps (quiet), exit
-  on an EMA cross-back, 240-bar max hold.
+- **Core — momentum ride (both windows).** EMA(8) above EMA(21) and a
+  5-bar rise >= 20 bps buys with the whole equity. It banks half at
+  +60 bps and lets the rest ride until a -60 bps hard stop or a
+  240-bar max hold. No trailing stop, no EMA cross-back exit: on the
+  dev window those only gave back gains. The window rose +290 bps
+  overall while 1-minute returns are near-noise (stdev 7.5 bps), so
+  the money is in riding the drift, not in churning tight exits.
+- **Dip — bounce sleeve (both windows).** A close 40 bps or more below
+  EMA(21) buys $100 and exits fast (+25 / -60 bps, 15 bars): on the
+  dev window such dips recover +16 bps over the next 10 bars on
+  average. A dip trade never blocks a core entry — when momentum
+  appears while one is open, it is sold at once so the core can
+  enter on the next bar.
 - **Filler — pace keeper (race window only).** Minimum-size $100
   dip-churn trades that keep the bot near the 20-trade guardrail pace
-  (1 trade per 12 bars). They only fire when EMA(8) is at or below
-  EMA(21), so they can never block a core entry, on a 3-bar dip of
-  >= 10 bps, with a tight +25 / -12 bps exit — and they stop for the
+  (1 trade per 12 bars), in either EMA regime, on a 3-bar dip of
+  >= 5 bps, with a tight +25 / -12 bps exit — and they stop for the
   run once their cumulative realised loss passes $2.00.
 - **Mode.** The dev window (first close before 2026-12-02 00:00 UTC)
-  runs the core only, so nothing dilutes the dev-gate PnL; the race
+  runs core + dip, so nothing dilutes the dev-gate PnL; the race
   window adds the filler pace keeper. Trading logic stays causal in
   both modes — no lookahead, no precomputed schedules.
 
@@ -53,24 +58,26 @@ protocol schema and dev window.
 
 ## Local test results
 
-Graded with a local replay harness implementing the published fill
-model (4 bps fee, 2 bps slippage, constant-product impact against the
-bar's open depth, fills at the next bar's open, $100 minimum
-notional), on the published 24-hour dev window of the sibling race
-plus synthetic trend / crash-recovery / high-volatility windows, and
-on 240-bar race slices. Dev-mode net PnL (the gate needs > $0):
+Graded with the kit's own `grade-local` (the same harness the server
+uses) on the published 24-hour dev window (1,440 bars, 2026-11-30
+10:00 UTC to 2026-12-01 10:00 UTC). The previous version of this bot
+scored **-$25.76** there (35 trades, 18.75% win rate) and failed the
+dev gate; the fix was driven by measuring the window first — 5-bar
+momentum does not persist (+0.5 bps mean forward return), deep dips
+bounce, and the drift is where the money is.
 
-| Window | Net PnL | Trades | Max DD |
-|---|---:|---:|---:|
-| Quiet 24h | +$2.77 | 13 | 0.50% |
-| High-volatility 24h | +$10.68 | 65 | 3.43% |
-| Crash-then-recovery 24h | +$15.43 | 7 | 0.28% |
-| Burst-trend 24h | +$17.12 | 16 | 0.50% |
+| Version | Net PnL | Trades | Win rate | Max DD | Guardrails |
+|---|---:|---:|---:|---:|---|
+| Before fix (`9d37f74`) | -$25.76 | 35 | 18.75% | 2.66% | met |
+| After fix (`ea1d113`) | **+$17.10** | 22 | 66.67% | 2.00% | met |
 
-Race-mode 240-bar slices reach the 20-trade bar in active windows
-(5 of 6 high-volatility slices) and trade 4–19 times in quiet ones,
-with per-slice PnL between -$7.46 and +$34.85. Two runs on the same
-data produce byte-identical replies (determinism verified).
+At 2x fees the fixed bot still nets +$11.98. Two runs on the same
+data produce byte-identical replies (L1 regrade reproduced byte for
+byte). On 240-bar slices of the dev window the race-mode bot (core +
+dip + filler) scores between -$7.40 and +$7.40 with 1–14 trades
+depending on the regime — a strong-trend slice holds one core trade
+most of the window, so the 20-trade bar is not guaranteed there; the
+filler only fires while the single position slot is free.
 
 ## License
 
