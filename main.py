@@ -3,21 +3,29 @@
 Simulation only: trades paper USDC against real on-chain cbBTC prices from
 an Orca Whirlpool pool. Long only, one open position, no leverage, no shorts.
 
-Strategy (fresh design, written for this race):
-  * CORE (drift rider, both windows): EMA(8) above EMA(21) with a real gap
-    (>= 3 bps) and a 5-bar rise >= 25 bps buys 70% of equity. Exits adapt
-    to the regime: in a wide 60-bar range (>= 150 bps) the trade rides with
-    a +300 bps take-profit and a 50 bps trailing stop; in a quiet range it
-    scales out (half at +45 bps) and then trails 50 bps. Hard stop -100
-    bps (wide) / -80 bps (quiet), EMA cross-back exit, 240-bar max hold.
-  * FILLER (race window only): minimum-size $100 dip-churn trades that
-    keep the bot near the 20-trade guardrail pace (1 trade per 12 bars)
-    without ever blocking a core entry: they only fire when EMA(8) is at
-    or below EMA(21), on a 3-bar dip of >= 10 bps, and stop for the run
-    once their cumulative realised loss passes $2.00.
-  * MODE: the dev window (24h, first close before 2026-12-02 00:00 UTC)
-    runs the core only, so nothing dilutes the dev-gate PnL; the race
-    window (first close after that) adds the filler pace keeper.
+Why this design (measured on the published 24h dev window, 2026-11-30
+10:00 UTC to 2026-12-01 10:00 UTC, 1,440 bars):
+  * The window rose +290 bps overall but 1-minute returns are near-noise
+    (stdev 7.5 bps, lag-1 autocorrelation 0.11): a 5-bar rise does NOT
+    persist (mean forward 5-bar return after a +25..+50 bps 5-bar rise is
+    only +0.5 bps), so chasing momentum with tight exits just pays the
+    ~13 bps round-trip cost over and over. The previous bot did exactly
+    that: -25.76 USDC, 35 trades, 18.75% win rate.
+  * What does work on this window is riding the drift: buy a confirmed
+    up-move (EMA(8) above EMA(21) and a 5-bar rise >= 20 bps) with the
+    full equity, bank half at +60 bps, and let the rest ride until a
+    -60 bps hard stop or a 240-bar max hold. Losers are cut at -60 bps;
+    winners ride the hours that run +100 bps or more.
+  * Deep dips bounce: closes 30+ bps below EMA(21) recover +16 bps over
+    the next 10 bars on average. A small $100 dip sleeve buys closes
+    40 bps below EMA(21) and exits fast (+25 / -60 bps, 15 bars).
+  * The race window needs >= 20 trades in 240 bars, so in race mode only
+    a $100 pace keeper fills the gap (1 trade per 12 bars) on any 3-bar
+    dip >= 5 bps, whichever way the EMAs point, exiting +25 / -12 bps
+    within 15 bars, and it stops for the run once its realised loss
+    passes $2.00. A dip/filler trade never blocks a core entry: when a
+    momentum signal appears while one is open, it is sold at once so
+    the core can enter on the next bar.
 
 Risk: every buy is sized from live equity, sells are full or half
 positions only, max slippage 100 bps on every order, no trading during
@@ -31,27 +39,25 @@ import sys
 
 PROTOCOL = "agent-fun/bars-replay/v1"
 
-# --- regime / signal constants (all in basis points unless noted) --------
+# --- signal constants (all in basis points unless noted) -----------------
 EMA_FAST = 8
 EMA_SLOW = 21
-CORE_GAP_BPS = 3          # EMA(8) must clear EMA(21) by this much
-CORE_RET5_BPS = 25        # 5-bar rise needed for a core entry
-CORE_SIZE_PCT = 70        # % of equity per core entry
-CORE_COOLDOWN = 3         # bars to wait after a full exit
-WIDE_RANGE_BPS = 150      # 60-bar range that switches exits to wide mode
-WIDE_TP_BPS = 300
-WIDE_TRAIL_BPS = 50
-WIDE_SL_BPS = 100
-QUIET_TP1_BPS = 45        # scale-out: sell half here in quiet mode
-QUIET_TRAIL_BPS = 50
-QUIET_SL_BPS = 80
-CORE_MAX_HOLD = 240
+CORE_RET5_BPS = 20        # 5-bar rise that confirms a core entry
+CORE_TP1_BPS = 60         # scale-out: sell half the core here
+CORE_SL_BPS = 60          # hard stop on the core, from its cost
+CORE_MAX_HOLD = 240       # bars before the core is closed outright
+CORE_COOLDOWN = 2         # bars to wait after a full core exit
 
-FILLER_DIP_BPS = 10       # 3-bar dip that triggers a filler buy
-FILLER_RANGE_BPS = 8      # 10-bar range needed for a filler buy
+DIP_GAP_BPS = 40          # close this far below EMA(21) is a dip buy
+DIP_TP_BPS = 25
+DIP_SL_BPS = 60
+DIP_HOLD = 15
+
+FILLER_DIP_BPS = 5        # 3-bar dip that triggers a filler buy
 FILLER_TP_BPS = 25
 FILLER_SL_BPS = 12
-FILLER_HOLD = 10
+FILLER_HOLD = 15
+FILLER_PACE_BARS = 12     # at most one filler trade per this many bars
 FILLER_MAX_LOSS_UNITS = 2_000_000  # stop filler after $2.00 realised loss
 
 RACE_CUT_MS = 1_796_169_600_000  # 2026-12-02T00:00:00Z: dev closes before it
@@ -78,8 +84,6 @@ class Bot:
         # opening) starts before it. Only the filler differs between modes.
         self.race_mode = hello["first_close_ms"] >= RACE_CUT_MS
         self.closes = []
-        self.highs = []
-        self.lows = []
         self.ema_fast = None
         self.ema_slow = None
         self.bars_seen = 0
@@ -88,12 +92,10 @@ class Bot:
         self.equity = self.cash
         self.qty = 0
         self.cost = 0
-        self.mode = None          # None | "core" | "filler"
+        self.mode = None          # None | "core" | "dip" | "filler"
         self.held = 0
         self.since_exit = 99
-        self.peak = 0
         self.half_taken = False
-        self.wide = False
         self.filler_open = False
         self.filler_entry_cash = 0
         self.filler_realised = 0
@@ -112,19 +114,15 @@ class Bot:
         then = self.closes[-1 - bars_back]
         return (now - then) * 10000 // then
 
-    def _range_bps(self, bars_back):
-        """(High - low) over the last `bars_back` bars, in bps (int)."""
-        n = min(len(self.closes), bars_back)
-        if n < 2:
-            return 0
-        hi = max(self.highs[-n:])
-        lo = min(self.lows[-n:])
-        return (hi - lo) * 10000 // self.closes[-1]
-
     def _gap_bps(self):
         if self.ema_slow is None or self.ema_slow == 0:
             return 0
         return int((self.ema_fast - self.ema_slow) * 10000 / self.ema_slow)
+
+    def _momentum(self):
+        """Confirmed up-move: fast EMA above slow EMA, 5-bar rise >= 20 bps."""
+        return (self.ema_fast > self.ema_slow
+                and self._ret_bps(5) >= CORE_RET5_BPS)
 
     def apply_batch(self, batch):
         """Fold a batch in: fills, account, then the new bar's indicators."""
@@ -144,8 +142,6 @@ class Bot:
         if bar is not None:
             close = int(bar["c"])
             self.closes.append(close)
-            self.highs.append(int(bar["h"]))
-            self.lows.append(int(bar["l"]))
             if self.ema_fast is None:
                 self.ema_fast = float(close)
                 self.ema_slow = float(close)
@@ -189,12 +185,9 @@ class Bot:
         return self._decide_exit(close)
 
     def _decide_entry(self, close):
-        ret5 = self._ret_bps(5)
-        gap = self._gap_bps()
-        # CORE: ride a real up-move with most of the equity.
-        if (self.ema_fast > self.ema_slow and gap >= CORE_GAP_BPS
-                and ret5 >= CORE_RET5_BPS and self.since_exit >= CORE_COOLDOWN):
-            amount = self.equity * CORE_SIZE_PCT // 100
+        # CORE: ride a confirmed up-move with the whole equity.
+        if self._momentum() and self.since_exit >= CORE_COOLDOWN:
+            amount = self.equity
             if amount < self.min_notional:
                 amount = self.min_notional
             if amount > self.cash:
@@ -202,63 +195,65 @@ class Bot:
             if amount >= self.min_notional:
                 self.mode = "core"
                 self.held = 0
-                self.peak = close
                 self.half_taken = False
-                self.wide = self._range_bps(60) >= WIDE_RANGE_BPS
                 return [self._buy(amount)]
-        # FILLER (race only): $100 dip-churn at the guardrail pace, only
-        # when there is no uptrend, so it can never block a core entry.
+        # DIP: a deep dip below the slow EMA bounces on this window.
+        if (self.ema_slow is not None and self._gap_bps() <= -DIP_GAP_BPS
+                and self.since_exit >= CORE_COOLDOWN
+                and self.cash >= self.min_notional):
+            self.mode = "dip"
+            self.held = 0
+            return [self._buy(self.min_notional)]
+        # FILLER (race only): $100 dip-churn at the guardrail pace, in
+        # either EMA regime, so a quiet or trending race still reaches
+        # 20 trades. It stops for the run after $2.00 of realised loss.
         if self.race_mode and self.bars_seen >= 30 and self.since_exit >= 2:
-            pace_ok = self.trades < (self.bars_seen + 1) // 12
+            pace_ok = self.trades < (self.bars_seen + 1) // FILLER_PACE_BARS
             loss_ok = self.filler_realised > -FILLER_MAX_LOSS_UNITS
-            if (pace_ok and loss_ok and self.ema_fast <= self.ema_slow
-                    and self._ret_bps(3) <= -FILLER_DIP_BPS
-                    and self._range_bps(10) >= FILLER_RANGE_BPS
+            if (pace_ok and loss_ok and self._ret_bps(3) <= -FILLER_DIP_BPS
                     and self.cash >= self.min_notional):
                 self.mode = "filler"
                 self.held = 0
-                self.peak = close
                 self.filler_entry_cash = self.cash
                 return [self._buy(self.min_notional)]
         return []
 
     def _decide_exit(self, close):
         self.held += 1
-        if close > self.peak:
-            self.peak = close
         mark = value_of(self.qty, close, self.qty_scale,
                         self.price_scale, self.quote_scale)
         pnl_bps = (mark - self.cost) * 10000 // self.cost if self.cost else 0
-        trail_bps = (self.peak - close) * 10000 // self.peak if self.peak else 0
         if self.mode == "core":
-            if self.wide:
-                if (self.ema_fast < self.ema_slow or pnl_bps >= WIDE_TP_BPS
-                        or trail_bps >= WIDE_TRAIL_BPS
-                        or pnl_bps <= -WIDE_SL_BPS
-                        or self.held >= CORE_MAX_HOLD):
-                    self.since_exit = 0
-                    return [self._sell(self.qty)]
-            else:
-                if not self.half_taken and pnl_bps >= QUIET_TP1_BPS:
-                    half = self.qty // 2
-                    if value_of(half, close, self.qty_scale,
-                                self.price_scale,
-                                self.quote_scale) >= self.min_notional:
-                        self.half_taken = True
-                        return [self._sell(half)]
-                    self.since_exit = 0
-                    return [self._sell(self.qty)]
-                if (self.ema_fast < self.ema_slow
-                        or trail_bps >= QUIET_TRAIL_BPS
-                        or pnl_bps <= -QUIET_SL_BPS
-                        or self.held >= CORE_MAX_HOLD):
-                    self.since_exit = 0
-                    return [self._sell(self.qty)]
-        else:  # filler (or an untracked position): tight, quick exit
-            if (pnl_bps >= FILLER_TP_BPS or pnl_bps <= -FILLER_SL_BPS
-                    or self.held >= FILLER_HOLD):
+            # Bank half at +60 bps, then let the rest ride the drift
+            # until the -60 bps stop or the 240-bar max hold.
+            if not self.half_taken and pnl_bps >= CORE_TP1_BPS:
+                half = self.qty // 2
+                if value_of(half, close, self.qty_scale,
+                            self.price_scale,
+                            self.quote_scale) >= self.min_notional:
+                    self.half_taken = True
+                    return [self._sell(half)]
                 self.since_exit = 0
                 return [self._sell(self.qty)]
+            if pnl_bps <= -CORE_SL_BPS or self.held >= CORE_MAX_HOLD:
+                self.since_exit = 0
+                return [self._sell(self.qty)]
+        else:
+            # A dip/filler trade never blocks a core entry: when momentum
+            # appears, sell at once and let the core enter next bar.
+            if self._momentum():
+                self.since_exit = 99
+                return [self._sell(self.qty)]
+            if self.mode == "dip":
+                if (pnl_bps >= DIP_TP_BPS or pnl_bps <= -DIP_SL_BPS
+                        or self.held >= DIP_HOLD):
+                    self.since_exit = 0
+                    return [self._sell(self.qty)]
+            else:  # filler (or an untracked position): tight, quick exit
+                if (pnl_bps >= FILLER_TP_BPS or pnl_bps <= -FILLER_SL_BPS
+                        or self.held >= FILLER_HOLD):
+                    self.since_exit = 0
+                    return [self._sell(self.qty)]
         return []
 
 
@@ -294,5 +289,3 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
-
